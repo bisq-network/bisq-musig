@@ -35,6 +35,11 @@ pub fn create_half_deposit_psbt(
     recipients.extend(trade_fee_receivers.iter()
         .map(|r| (r.address.script_pubkey(), r.amount)));
 
+    // BDK multiplies the fee rate by the tx weight unchecked, which panics on overflow (or wraps,
+    // in a release build). No tx can need a fee above the money supply, so refuse such a rate:
+    fee_rate.checked_mul_by_weight(Weight::MAX_BLOCK)
+        .filter(|fee| *fee <= Amount::MAX_MONEY)
+        .ok_or(TransactionErrorKind::Overflow)?;
     let mut psbt = wallet.create_psbt(recipients, fee_rate)?;
 
     // Calculate tx fee overpay unconditionally, as this performs additional checks on the PSBT:
@@ -329,6 +334,18 @@ mod tests {
         assert!(fee_rate * actual_weight > fee_amount);
         assert_eq!(fee_rate * ideal_weight, fee_amount);
         Ok(())
+    }
+
+    #[test]
+    fn half_deposit_psbt_with_an_absurd_fee_rate_is_an_error() {
+        let descriptor = test_utils::get_test_tr_single_sig_xprv();
+        let mut wallet = test_utils::get_funded_wallet_single(descriptor).0;
+        let deposit_amount = Amount::from_sat(40_000);
+
+        // The largest fee rate that the RPC layer lets through (`check_in_signed_range`):
+        let fee_rate = FeeRate::from_sat_per_kwu(i64::MAX as u64);
+        let result = create_half_deposit_psbt(&mut wallet, deposit_amount, fee_rate, &[], &mut rand::rng());
+        assert!(matches!(result, Err(TransactionErrorKind::Overflow)));
     }
 
     #[test]
