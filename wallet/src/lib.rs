@@ -1327,6 +1327,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn build_tx_spends_the_utxos_the_caller_requires() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(mem_storage.store, &test_password(), Network::Regtest)?;
+        wallet.import_private_key(new_private_key(), None)?;
+        wallet.sync_all(&MockedBDKElectrum {}).await?;
+        let own_outpoint = wallet
+            .list_unspent()
+            .next()
+            .expect("sync should provide a wallet-owned UTXO")
+            .outpoint;
+        let drain_to = wallet.next_address(KeychainKind::Internal)?.script_pubkey();
+
+        // `drain_wallet` makes every wallet-owned UTXO required; the imported one comes on top.
+        let mut builder = wallet.build_tx();
+        builder
+            .fee_rate(FeeRate::from_sat_per_kwu(250))
+            .drain_wallet()
+            .drain_to(drain_to.clone());
+        let spent = builder.finish()?.unsigned_tx.input;
+        assert_eq!(
+            spent.len(),
+            2,
+            "the HD and the imported UTXO must both be spent"
+        );
+        assert!(spent.iter().any(|i| i.previous_output == own_outpoint));
+
+        // A UTXO added with `add_utxo` must be spent, even when the imported UTXO alone pays.
+        let mut builder = wallet.build_tx();
+        builder
+            .fee_rate(FeeRate::from_sat_per_kwu(250))
+            .add_utxo(own_outpoint)?
+            .add_recipient(drain_to, Amount::from_sat(10_000));
+        let tx = builder.finish()?.unsigned_tx;
+        assert!(tx.input.iter().any(|i| i.previous_output == own_outpoint));
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn drain_imported_balance_preserves_locked_imported_coins() -> anyhow::Result<()> {
         let mem_storage = MemDbHandle::new()?;
         let mut wallet = BMPWallet::new(mem_storage.store, &test_password(), Network::Regtest)?;

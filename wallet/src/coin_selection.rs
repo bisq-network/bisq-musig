@@ -13,42 +13,30 @@ impl CoinSelectionAlgorithm for AlwaysSpendImportedFirst {
     fn coin_select<R: key::rand::RngCore>(
         &self,
         mut required_utxos: Vec<WeightedUtxo>,
-        mut optional_utxos: Vec<WeightedUtxo>,
+        optional_utxos: Vec<WeightedUtxo>,
         fee_rate: FeeRate,
         target_amount: Amount,
         drain_script: &Script,
         rand: &mut R,
     ) -> Result<CoinSelectionResult, InsufficientFunds> {
-        let mut imported_utxos = self.0.clone();
+        // The imported utxos are always spent, on top of the utxos the caller requires (e.g. via
+        // `TxBuilder::add_utxo` or `drain_wallet`). Skip any the caller already requires, so that
+        // no input is added twice.
+        for imported in &self.0 {
+            let outpoint = imported.utxo.outpoint();
+            if !required_utxos.iter().any(|r| r.utxo.outpoint() == outpoint) {
+                required_utxos.push(imported.clone());
+            }
+        }
 
-        // Attempt to build the tx with only imported if it fails before adding more utxos
-        let bnb = DefaultCoinSelectionAlgorithm::default();
-        let cs_result = bnb.coin_select(
-            imported_utxos.clone(),
-            optional_utxos.clone(),
+        DefaultCoinSelectionAlgorithm::default().coin_select(
+            required_utxos,
+            optional_utxos,
             fee_rate,
             target_amount,
             drain_script,
             rand,
-        );
-
-        if let Ok(res) = cs_result {
-            Ok(res)
-        } else {
-            // Take the required and put them inside the optional and replace the required with the
-            // imported utxos This is done so that imported utxos always get spent first
-            optional_utxos.append(&mut required_utxos);
-            required_utxos.append(&mut imported_utxos);
-
-            bnb.coin_select(
-                required_utxos,
-                optional_utxos,
-                fee_rate,
-                target_amount,
-                drain_script,
-                rand,
-            )
-        }
+        )
     }
 }
 
@@ -79,6 +67,7 @@ impl CoinSelectionAlgorithm for SpendImportedOnly {
 }
 #[cfg(test)]
 mod tests {
+    use bdk_wallet::Utxo;
     use bdk_wallet::bitcoin::key::rand::thread_rng;
     use bdk_wallet::bitcoin::{Amount, FeeRate, ScriptBuf};
     use bdk_wallet::coin_selection::{CoinSelectionAlgorithm as _, Excess};
@@ -143,7 +132,7 @@ mod tests {
 
         let res = selection_strategy
             .coin_select(
-                imported_utxos.clone(),
+                vec![],
                 local_utxos.clone(),
                 FeeRate::from_sat_per_kwu(50_000),
                 target_amount,
@@ -154,5 +143,43 @@ mod tests {
 
         assert_eq!(res.selected.len(), 1);
         assert!(matches!(res.excess, Excess::Change { amount: _, fee: _ }));
+    }
+
+    #[test]
+    fn required_utxos_are_spent_alongside_imported_ones() {
+        let imported = foreign_utxo(Amount::from_int_btc(1), 1);
+        let required = confirmed_utxo(Amount::from_btc(0.5).unwrap(), 2, 1, 1_231_006_505);
+        let optional = vec![confirmed_utxo(Amount::from_int_btc(1), 3, 1, 1_231_006_505)];
+        let selection_strategy = AlwaysSpendImportedFirst(vec![imported.clone()]);
+
+        // The imported utxo alone pays the target, but the caller's required utxo is still spent.
+        let res = selection_strategy
+            .coin_select(
+                vec![required.clone()],
+                optional.clone(),
+                FeeRate::from_sat_per_kwu(250),
+                Amount::from_btc(0.1).unwrap(),
+                &ScriptBuf::default(),
+                &mut thread_rng(),
+            )
+            .unwrap();
+        let selected = res.selected.iter().map(Utxo::outpoint).collect::<Vec<_>>();
+        assert_eq!(
+            selected,
+            [required.utxo.outpoint(), imported.utxo.outpoint()]
+        );
+
+        // An imported utxo the caller already requires is spent only once.
+        let res = selection_strategy
+            .coin_select(
+                vec![imported.clone()],
+                optional,
+                FeeRate::from_sat_per_kwu(250),
+                Amount::from_btc(0.1).unwrap(),
+                &ScriptBuf::default(),
+                &mut thread_rng(),
+            )
+            .unwrap();
+        assert_eq!(res.selected.len(), 1);
     }
 }
