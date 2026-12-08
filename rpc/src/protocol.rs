@@ -930,3 +930,6 @@ pub enum ProtocolErrorKind {
     Multisig(#[from] protocol::multisig::MultisigErrorKind),
     Wallet(#[from] wallet::error::WalletErrorKind),
 }
+
+#[cfg(test)]
+mod tests;
