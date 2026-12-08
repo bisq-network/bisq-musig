@@ -333,6 +333,52 @@ impl ChainDataSource for MockedBDKElectrumWithCoinbase {
     }
 }
 
+/// Confirms `tx` in a new block at height 3,000 and reports it to every wallet, as a real chain
+/// data source does since all wallets see all transactions.
+pub struct MockedBDKElectrumWithTx {
+    pub tx: Transaction,
+}
+
+impl ChainDataSource for MockedBDKElectrumWithTx {
+    const RECOVERY_HEIGHT: usize = 10;
+    const BATCH_SIZE: usize = 1;
+    const STOP_GAP: usize = 1;
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the ChainDataSource trait requires an async method"
+    )]
+    async fn sync(
+        &self,
+        persister: Vec<&mut PersistedWallet<impl BMPWalletPersister>>,
+    ) -> Result<(), ChainDataSourceError> {
+        let block_id = BlockId {
+            height: 3_000,
+            hash: BlockHash::all_zeros(),
+        };
+        for wallet in persister {
+            insert_checkpoint(wallet, block_id);
+            let mut tx_update = bdk_wallet::chain::TxUpdate::default();
+            tx_update.txs = vec![std::sync::Arc::new(self.tx.clone())];
+            tx_update.anchors = [(
+                ConfirmationBlockTime {
+                    block_id,
+                    confirmation_time: 3_000,
+                },
+                self.tx.compute_txid(),
+            )]
+            .into();
+            wallet
+                .apply_update(bdk_wallet::Update {
+                    tx_update,
+                    ..Default::default()
+                })
+                .expect("failed to apply tx update");
+        }
+        Ok(())
+    }
+}
+
 pub fn verify_signature(
     signing_key: &PrivateKey,
     witness: &Witness,

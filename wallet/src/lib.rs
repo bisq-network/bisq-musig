@@ -50,7 +50,8 @@ mod tests {
     use crate::test_utils::{
         MemDbHandle, MockedBDKElectrum, MockedBDKElectrumWithCoinbase,
         MockedBDKElectrumWithEvictedSpend, MockedBDKElectrumWithPending,
-        MockedBDKElectrumWithSpend, MockedBDKElectrumWithSpendOf, derive_public_key, test_password,
+        MockedBDKElectrumWithSpend, MockedBDKElectrumWithSpendOf, MockedBDKElectrumWithTx,
+        derive_public_key, test_password,
     };
     use crate::utils::derive_key_from_password;
 
@@ -1942,6 +1943,86 @@ mod tests {
             0,
             "a spent imported output must not still be listed as unspent"
         );
+
+        Ok(())
+    }
+
+    /// Regression test for #202: the HD wallet funds a transaction that pays to a key imported
+    /// only later, so the HD wallet already knows the full funding transaction. The imported
+    /// output must still be spendable, not just counted in the balance.
+    #[tokio::test]
+    async fn imported_output_of_a_known_funding_tx_is_selectable() -> anyhow::Result<()> {
+        let mut mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?;
+        wallet.sync_all(&MockedBDKElectrum {}).await?;
+
+        let secret = new_private_key();
+        let imported_address = Address::from_script(
+            &ImportedKey::new(secret, None)?.script_pubkey(),
+            Network::Regtest,
+        )?;
+        let imported_amount = Amount::from_sat(40_000_000);
+        let funding = wallet.send_to_address(
+            &imported_address,
+            imported_amount,
+            FeeRate::from_sat_per_kwu(250),
+        )?;
+        let imported_vout = funding
+            .output
+            .iter()
+            .position(|out| out.script_pubkey == imported_address.script_pubkey())
+            .expect("the funding tx pays the imported key");
+        let imported_outpoint =
+            OutPoint::new(funding.compute_txid(), u32::try_from(imported_vout)?);
+
+        wallet.import_private_key(secret, None)?;
+        mem_storage.anchor_imported_key(&wallet.imported_keys()[0])?;
+        wallet
+            .sync_all(&MockedBDKElectrumWithTx {
+                tx: funding.clone(),
+            })
+            .await?;
+
+        assert!(
+            wallet.tx_graph().get_tx(funding.compute_txid()).is_some(),
+            "the HD wallet knows the whole funding tx"
+        );
+        assert_eq!(wallet.imported_balance().confirmed, imported_amount);
+        assert!(
+            wallet
+                .list_utxos()
+                .iter()
+                .any(|utxo| utxo.imported
+                    && OutPoint::new(utxo.tx_id, utxo.vout) == imported_outpoint),
+            "the imported output is listed"
+        );
+
+        // Imported coins are spent first.
+        let mut builder = wallet.build_tx();
+        builder
+            .fee_rate(FeeRate::from_sat_per_kwu(250))
+            .add_recipient(ScriptBuf::default(), Amount::from_sat(100_000));
+        let psbt = builder.finish()?;
+        assert!(
+            psbt.unsigned_tx
+                .input
+                .iter()
+                .any(|input| input.previous_output == imported_outpoint),
+            "build_tx must select the imported output"
+        );
+
+        let psbt = wallet.drain_imported_balance(FeeRate::from_sat_per_kwu(250))?;
+        let inputs: Vec<OutPoint> = psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .map(|input| input.previous_output)
+            .collect();
+        assert_eq!(inputs, [imported_outpoint]);
 
         Ok(())
     }
